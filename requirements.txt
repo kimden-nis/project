@@ -1,0 +1,11 @@
+nltk 
+numpy 
+pandas 
+lightgbm 
+scikit-learn 
+imbalanced-learn 
+sentence-transformers 
+shap 
+matplotlib 
+seaborn 
+joblib 

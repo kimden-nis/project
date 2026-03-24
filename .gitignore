@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment variables
+.env
+
+# ML artifacts (IMPORTANT)
+cached_embeddings/
+models/
+*.npy
+*.h5
+*.pt
+*.pkl
+
+# Data (keep only small samples if needed)
+data/
+
+# VS Code
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
