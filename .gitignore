@@ -14,23 +14,37 @@ venv/
 # Environment variables
 .env
 
-# ML artifacts (IMPORTANT)
+# ML artifacts
 cached_embeddings/
 models/
+saved_models/
+checkpoints/
+
 *.npy
 *.h5
 *.pt
 *.pkl
+*.lgb
 
-# Data (keep only small samples if needed)
-data/
+# Data (allow small samples)
+data/*
+!data/sample/
+
+# Outputs
+outputs/
+
+# Logs & temp
+*.log
+*.tmp
+*.cache
+
+# Build files
+build/
+dist/
+*.egg-info/
 
 # VS Code
 .vscode/
-
-saved_models/
-outputs/
-*.lgb
 
 # OS
 .DS_Store
