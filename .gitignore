@@ -28,6 +28,10 @@ data/
 # VS Code
 .vscode/
 
+saved_models/
+outputs/
+*.lgb
+
 # OS
 .DS_Store
 Thumbs.db
