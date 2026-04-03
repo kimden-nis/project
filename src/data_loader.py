@@ -1,22 +1,32 @@
 # ============================================================
 # data_loader.py  —  Load, validate, and clean both datasets.
 #
-# COLUMN PROVENANCE (important for future maintainers):
-# ─────────────────────────────────────────────────────
-# books_data.csv (Google Books API source):
-#   ratingsCount  → Num_Ratings  (count of ratings, NOT an average)
-#                   Values range 1–4895; confirmed by max > 5.
-#                   Used by MIN_RATINGS_WARM filter and log_ratings_count.
+# CHANGES vs previous version:
+#   load_cold_data() — updated to handle prerelease_data_real.csv:
+#     - author_prior_books added to numeric columns
+#     - Popular column preserved if already present
+#     - pub_year and Publisher handled gracefully
+#     - Backwards compatible with synthetic prerelease_data.csv
 #
-# Books_rating.csv (Amazon reviews source, 3M rows):
-#   count(review/score) per Title → Num_Ratings (OVERRIDES books_data value)
-#   mean(review/score)  per Title → Avg_Rating  (star rating 0–5)
-#   std(review/score)   per Title → review_score_std
-#   pct review/score==5 per Title → pct_5star
+# COLUMN PROVENANCE:
+# ──────────────────
+# books_data.csv (Google Books API):
+#   ratingsCount → Num_Ratings (COUNT, not average)
+#   publishedDate → Publication_Date
 #
-# If Books_rating.csv is absent, Num_Ratings falls back to the
-# books_data.csv ratingsCount value (still a count, just from a
-# different source), and Avg_Rating falls back to 0.0.
+# Books_rating.csv (Amazon reviews, 3M rows):
+#   count(review/score) per Title → Num_Ratings (overrides above)
+#   mean(review/score)  per Title → Avg_Rating (star rating 0-5)
+#
+# prerelease_data_real.csv (built by build_cold_dataset.py):
+#   author_popularity  → author_prior_avg_ratings
+#   genre_trend_score  → genre_prior_avg_ratings
+#   preorder_volume    → early_reviews count (first 90 days)
+#   social_media_mentions → early_avg_score
+#   marketing_spend    → publisher_track_record
+#   early_reviews      → early_score_std
+#   author_prior_books → author books published before this one
+#   Popular            → pre-computed label (top 20% by total_reviews)
 # ============================================================
 
 import ast
@@ -33,47 +43,34 @@ from src.config import (
 def _safe_eval_list(value):
     """Parse a stringified list, return empty list on failure."""
     try:
-        result = ast.literal_eval(value)
+        result = ast.literal_eval(str(value))
         return result if isinstance(result, list) else []
     except Exception:
         return []
 
 
-def _to_int(series: pd.Series) -> pd.Series:
-    """Strip commas / whitespace then cast to int."""
-    return series.astype(str).str.replace(",", "").str.strip().astype(float).astype(int)
+def _detect_column(df: pd.DataFrame, candidates: list):
+    """Find first matching column name case-insensitively."""
+    col_lower = {c.lower(): c for c in df.columns}
+    for candidate in candidates:
+        match = col_lower.get(candidate.lower())
+        if match is not None:
+            return match
+    return None
 
 
-# ── ratings enrichment (optional) ────────────────────────────
+# ── ratings enrichment ────────────────────────────────────────
 
 def _load_ratings_agg() -> pd.DataFrame:
-    """
-    Load Books_rating.csv and aggregate per-book review stats.
-
-    Returns a DataFrame with columns:
-        Title, avg_review_score, review_score_std, pct_5star
-
-    Returns an empty DataFrame if the file is not found.
-    File is ~3GB — we load only the two columns we need and
-    process in 100k-row chunks to stay memory-efficient.
-
-    Expected column names in Books_rating.csv:
-        'Title'        — book title (join key)
-        'review/score' — individual star rating (1–5)
-    """
     if not os.path.exists(RATINGS_DATA_PATH):
-        print("  ℹ️  Books_rating.csv not found — avg_review_score will be 0.0")
-        print("      To enrich warm data, download it from Kaggle:")
-        print("      kaggle datasets download mohamedbakhet/amazon-books-reviews "
-              "-f Books_rating.csv --path data\\")
+        print("  ℹ️  Books_rating.csv not found — Avg_Rating will be 0.0")
         return pd.DataFrame()
 
     print(f"  🔹 Loading ratings from {RATINGS_DATA_PATH} (chunked) …")
 
-    # ── detect actual column names (Amazon dataset uses 'review/score')
-    sample     = pd.read_csv(RATINGS_DATA_PATH, nrows=1)
-    score_col  = None
-    title_col  = None
+    sample    = pd.read_csv(RATINGS_DATA_PATH, nrows=1)
+    score_col = None
+    title_col = None
     for col in sample.columns:
         if "score" in col.lower() or "rating" in col.lower():
             score_col = col
@@ -81,39 +78,33 @@ def _load_ratings_agg() -> pd.DataFrame:
             title_col = col
 
     if score_col is None or title_col is None:
-        print(f"  ⚠️  Could not detect title/score columns in ratings file.")
-        print(f"      Found columns: {list(sample.columns)}")
+        print(f"  ⚠️  Could not detect title/score columns.")
         return pd.DataFrame()
 
     print(f"  ✅ Detected columns: title='{title_col}', score='{score_col}'")
 
-    # ── chunked aggregation — avoids loading 3GB at once
-    chunks      = []
-    chunk_size  = 100_000
-    reader      = pd.read_csv(
-        RATINGS_DATA_PATH,
+    chunks    = []
+    reader    = pd.read_csv(
+        RATINGS_PATH if False else RATINGS_DATA_PATH,
         usecols=[title_col, score_col],
         on_bad_lines="skip",
-        chunksize=chunk_size,
+        chunksize=100_000,
     )
     for i, chunk in enumerate(reader):
         chunk[score_col] = pd.to_numeric(chunk[score_col], errors="coerce")
         chunks.append(chunk.dropna(subset=[score_col]))
         if (i + 1) % 10 == 0:
-            print(f"    … processed {(i+1)*chunk_size:,} rows", end="\r")
+            print(f"    … processed {(i+1)*100_000:,} rows", end="\r")
 
     print(f"\n  ✅ Ratings file fully loaded")
     all_ratings = pd.concat(chunks, ignore_index=True)
 
-    # ── aggregate per book
-    # Num_Ratings : count of individual reviews — real popularity proxy
-    # Avg_Rating  : mean star score — quality signal (replaces books_data value)
     agg = (
         all_ratings
         .groupby(title_col)[score_col]
         .agg(
-            Num_Ratings      = "count",                    # real review count
-            Avg_Rating       = "mean",                     # mean star rating 0–5
+            Num_Ratings      = "count",
+            Avg_Rating       = "mean",
             review_score_std = "std",
             pct_5star        = lambda x: (x == 5).mean(),
         )
@@ -125,80 +116,101 @@ def _load_ratings_agg() -> pd.DataFrame:
     return agg
 
 
-# ── warm data (existing books with ratings) ──────────────────
+# ── warm data ─────────────────────────────────────────────────
 
 def load_warm_data() -> pd.DataFrame:
     df = pd.read_csv(WARM_DATA_PATH, on_bad_lines="skip")
     df = df.sample(frac=1, random_state=RANDOM_SEED).reset_index(drop=True)
     df.columns = df.columns.str.strip()
 
-    df = df.rename(columns={
-        "Title"         : "Book",
-        "authors"       : "Author",
-        "description"   : "Description",
-        "categories"    : "Genres",
-        "ratingsCount"  : "Num_Ratings",   # COUNT of ratings (confirmed: max=4895)
-        "publishedDate" : "Publication_Date",
-        "publisher"     : "Publisher",
-    })
+    print(f"  📋 CSV columns detected: {list(df.columns)}")
+
+    title_col   = _detect_column(df, ["Title", "title", "Book", "book_title"])
+    author_col  = _detect_column(df, ["authors", "Authors", "author", "Author"])
+    desc_col    = _detect_column(df, ["description", "Description", "desc"])
+    genre_col   = _detect_column(df, ["categories", "Categories", "genres",
+                                       "Genres", "genre", "Genre"])
+    ratings_col = _detect_column(df, ["ratingsCount", "ratings_count",
+                                       "RatingsCount", "Num_Ratings",
+                                       "num_ratings", "ratings"])
+    date_col    = _detect_column(df, ["publishedDate", "published_date",
+                                       "Publication_Date", "publication_date",
+                                       "PublishedDate", "date", "year"])
+    pub_col     = _detect_column(df, ["publisher", "Publisher"])
+
+    detection = {
+        "Title": title_col, "Author": author_col, "Description": desc_col,
+        "Genres": genre_col, "Ratings": ratings_col,
+        "Date": date_col, "Publisher": pub_col,
+    }
+    missing = [k for k, v in detection.items() if v is None]
+    if missing:
+        print(f"  ⚠️  Could not detect: {missing} — filling with defaults")
+    print(f"  ✅ Column mapping: { {k:v for k,v in detection.items() if v} }")
+
+    rename_map = {}
+    if title_col   and title_col   != "Book":            rename_map[title_col]   = "Book"
+    if author_col  and author_col  != "Author":          rename_map[author_col]  = "Author"
+    if desc_col    and desc_col    != "Description":     rename_map[desc_col]    = "Description"
+    if genre_col   and genre_col   != "Genres":          rename_map[genre_col]   = "Genres"
+    if ratings_col and ratings_col != "Num_Ratings":     rename_map[ratings_col] = "Num_Ratings"
+    if date_col    and date_col    != "Publication_Date":rename_map[date_col]    = "Publication_Date"
+    if pub_col     and pub_col     != "Publisher":       rename_map[pub_col]     = "Publisher"
+    if rename_map:
+        df = df.rename(columns=rename_map)
 
     for col in ["Book", "Author", "Publisher"]:
+        if col not in df.columns:
+            df[col] = ""
         df[col] = df[col].fillna("").astype(str)
 
+    if "Description" not in df.columns:
+        df["Description"] = ""
     df["Description"] = df["Description"].fillna("").astype(str)
 
-    # Genres
+    if "Genres" not in df.columns:
+        df["Genres"] = "['Unknown']"
     df["Genres"]      = df["Genres"].fillna("['Unknown']").astype(str)
     df["Genres_list"] = df["Genres"].apply(_safe_eval_list)
     df["Genres_str"]  = df["Genres_list"].apply(lambda x: " ".join(x))
 
-    # Num_Ratings from books_data.csv — used as fallback if Books_rating.csv absent
+    if "Num_Ratings" not in df.columns:
+        df["Num_Ratings"] = 0
     df["Num_Ratings"] = pd.to_numeric(
         df["Num_Ratings"].astype(str).str.replace(",", ""),
         errors="coerce",
     ).fillna(0).astype(int)
 
-    # Avg_Rating — books_data.csv has no average rating column.
-    # Will be overwritten by Books_rating.csv merge below if available.
     df["Avg_Rating"] = 0.0
 
-    # Publication age
-    df["publication_age"] = (
-        2025 - pd.to_datetime(df["Publication_Date"], errors="coerce")
-        .dt.year.fillna(2020)
-    ).clip(0, 200)
+    if "Publication_Date" in df.columns:
+        df["publication_age"] = (
+            2025 - pd.to_datetime(df["Publication_Date"], errors="coerce")
+            .dt.year.fillna(2020)
+        ).clip(0, 200)
+    else:
+        df["publication_age"] = 5
 
-    # ── Merge Books_rating.csv aggregation
-    # Overwrites both Num_Ratings (now real Amazon review count) and
-    # Avg_Rating (now real mean star score) for matched books.
-    # Unmatched books keep books_data.csv Num_Ratings and Avg_Rating=0.0.
     ratings_agg = _load_ratings_agg()
     if not ratings_agg.empty:
         df = df.merge(ratings_agg, on="Book", how="left", suffixes=("_gbooks", ""))
 
-        # Num_Ratings: prefer Amazon count (more reliable); fall back to Google Books
         if "Num_Ratings_gbooks" in df.columns:
             df["Num_Ratings"] = df["Num_Ratings"].fillna(df["Num_Ratings_gbooks"])
             df.drop(columns=["Num_Ratings_gbooks"], inplace=True)
-        df["Num_Ratings"] = df["Num_Ratings"].fillna(0).astype(int)
-
-        # Avg_Rating: sourced entirely from Amazon reviews (Google Books had none)
+        df["Num_Ratings"]      = df["Num_Ratings"].fillna(0).astype(int)
         df["Avg_Rating"]       = df["Avg_Rating"].fillna(0.0)
-        df["review_score_std"] = df["review_score_std"].fillna(0.0)
-        df["pct_5star"]        = df["pct_5star"].fillna(0.0)
+        df["review_score_std"] = df.get("review_score_std", pd.Series(0.0, index=df.index)).fillna(0.0)
+        df["pct_5star"]        = df.get("pct_5star",        pd.Series(0.0, index=df.index)).fillna(0.0)
 
         matched = (df["Avg_Rating"] > 0).sum()
         print(f"  ✅ Ratings merged: {matched:,} / {len(df):,} books "
               f"have Avg_Rating ({matched/len(df)*100:.1f}%)")
     else:
-        # Graceful fallback — pipeline runs without star rating signal
         df["review_score_std"] = 0.0
         df["pct_5star"]        = 0.0
 
-    # avg_review_score kept as alias so config.py WARM_NUMERIC_COLS still works
     df["avg_review_score"] = df["Avg_Rating"]
-
-    # Drop books with zero ratings — cannot form a meaningful popularity label
     df = df[df["Num_Ratings"] > 0].reset_index(drop=True)
 
     print(f"✅ Warm data loaded  — {len(df):,} books  "
@@ -207,21 +219,24 @@ def load_warm_data() -> pd.DataFrame:
     return df
 
 
-# ── cold data (pre/post-release books, no rating history) ────
+# ── cold data ─────────────────────────────────────────────────
 
 def load_cold_data() -> pd.DataFrame:
     """
-    Load prerelease_data.csv.
+    Load cold (pre-release) dataset.
 
-    Expected columns (at minimum):
-        Book, Author, Description, Genres,
-        author_popularity, genre_trend_score,
-        preorder_volume, social_media_mentions,
-        early_reviews, marketing_spend
+    Supports two formats:
+      1. prerelease_data_real.csv (built by build_cold_dataset.py)
+         Has pre-computed Popular label and real derived features.
+      2. prerelease_data.csv (legacy synthetic data)
+         No Popular label — will be computed by feature_engineering.
+
+    Both formats require: Book, Author, Description, Genres.
     """
     df = pd.read_csv(COLD_DATA_PATH)
     df = df.sample(frac=1, random_state=RANDOM_SEED).reset_index(drop=True)
 
+    # ── required text columns
     for col in ["Book", "Author", "Description", "Genres"]:
         if col not in df.columns:
             raise ValueError(f"[cold data] missing required column: '{col}'")
@@ -230,17 +245,43 @@ def load_cold_data() -> pd.DataFrame:
     df["Genres_list"] = df["Genres"].apply(_safe_eval_list)
     df["Genres_str"]  = df["Genres_list"].apply(lambda x: " ".join(x))
 
+    # ── numeric cold signals (real or synthetic)
     cold_numeric = [
         "author_popularity", "genre_trend_score",
         "preorder_volume", "social_media_mentions",
-        "early_reviews", "marketing_spend",
+        "marketing_spend", "early_reviews",
     ]
     for col in cold_numeric:
         if col not in df.columns:
-            print(f"  ⚠️  '{col}' not found in cold data — filling with 0")
+            print(f"  ⚠️  '{col}' not found — filling with 0")
             df[col] = 0
         else:
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+
+    # ── author_prior_books — new signal in real cold dataset
+    if "author_prior_books" in df.columns:
+        df["author_prior_books"] = pd.to_numeric(
+            df["author_prior_books"], errors="coerce"
+        ).fillna(0).astype(int)
+    else:
+        df["author_prior_books"] = 0
+
+    # ── pre-computed label — preserve if present
+    if "Popular" in df.columns:
+        df["Popular"] = pd.to_numeric(df["Popular"], errors="coerce").fillna(0).astype(int)
+        print(f"  ✅ Pre-computed Popular label found — "
+              f"{df['Popular'].sum():,} popular / "
+              f"{(df['Popular']==0).sum():,} not popular")
+
+    # ── optional metadata columns
+    if "pub_year" in df.columns:
+        df["pub_year"] = pd.to_numeric(df["pub_year"], errors="coerce").fillna(2020).astype(int)
+        df["publication_age"] = (2025 - df["pub_year"]).clip(0, 200)
+    else:
+        df["publication_age"] = 5
+
+    if "Publisher" not in df.columns:
+        df["Publisher"] = "Unknown"
 
     print(f"✅ Cold data loaded  — {len(df):,} books")
     return df

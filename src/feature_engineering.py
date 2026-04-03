@@ -3,15 +3,19 @@
 #                             PCA reduction, train/test splitting.
 #
 # CHANGES vs previous version:
-#   1. create_popularity_target() now applies MIN_RATINGS_WARM
-#      filter before building the label.  This eliminates the
-#      noise problem where "popular" meant 3 ratings vs 1.
-#   2. Log-transform applied before percentile ranking to reduce
-#      the extreme ratingsCount skew (range 1–4895).
-#   3. _add_derived_cols() adds three new numeric features:
-#        log_ratings_count  — book establishment signal
-#        avg_review_score   — passed through from data_loader
-#        author_total_ratings — author audience size
+#   split_data_temporal() added for cold pipeline.
+#
+#   WHY TEMPORAL SPLIT FOR COLD:
+#     Random splitting leaks future information into training.
+#     A book published in 2020 could appear in the training set,
+#     teaching the model patterns it couldn't have known when
+#     predicting a 2015 book at release time.
+#
+#     Temporal split: train = pub_year < COLD_CUTOFF_YEAR
+#                     test  = pub_year >= COLD_CUTOFF_YEAR
+#
+#     This mirrors real publisher use: the model is trained on
+#     historical books and asked to predict upcoming releases.
 # ============================================================
 
 import numpy as np
@@ -23,7 +27,7 @@ from sklearn.preprocessing import StandardScaler
 from src.config import (
     POPULARITY_QUANTILE, TEST_SIZE, RANDOM_SEED,
     WARM_NUMERIC_COLS, COLD_NUMERIC_COLS, PCA_COMPONENTS,
-    MIN_RATINGS_WARM,
+    MIN_RATINGS_WARM, COLD_CUTOFF_YEAR,
 )
 
 
@@ -32,33 +36,12 @@ from src.config import (
 def create_popularity_target(df: pd.DataFrame,
                               is_warm: bool = True) -> pd.DataFrame:
     """
-    For warm data  → uses Num_Ratings (top 20% per genre = popular).
-    For cold data  → uses a composite score from available signals.
-
-    WARM LABEL DESIGN (key decisions):
-    ─────────────────────────────────
-    Problem:  ratingsCount has median=2, 75th pct=5.
-              Top 20% within a genre of [1,1,1,1,2,3] = books
-              with 2–3 ratings → meaningless distinction.
-
-    Fix 1:  MIN_RATINGS_WARM filter removes books with too few
-            ratings to have a reliable label.  Only books the
-            public has actually engaged with are kept.
-
-    Fix 2:  log1p transform before percentile ranking.
-            Without it, one book with 4895 ratings dominates
-            the top percentile in its genre, and the boundary
-            between popular/not is still at very low counts.
-            With log1p: log(5)=1.6, log(50)=3.9, log(500)=6.2
-            — the scale becomes proportional and meaningful.
-
-    Fix 3:  Genre groups with < 5 books after filtering get
-            a global threshold instead of per-genre, preventing
-            tiny genres from producing degenerate labels.
+    Warm:  filter by MIN_RATINGS, log-transform, per-genre percentile.
+    Cold:  use pre-computed Popular label (from build_cold_dataset.py)
+           or fall back to composite score for synthetic data.
     """
     if is_warm and "Num_Ratings" in df.columns:
 
-        # ── Fix 1: quality filter
         before = len(df)
         df = df[df["Num_Ratings"] >= MIN_RATINGS_WARM].reset_index(drop=True)
         after = len(df)
@@ -72,16 +55,11 @@ def create_popularity_target(df: pd.DataFrame,
                 f"Lower MIN_RATINGS_WARM in config.py."
             )
 
-        # ── Fix 2: log transform
         df["_log_ratings"] = np.log1p(df["Num_Ratings"])
-
-        # ── Fix 3: per-genre label with fallback for tiny genres
-        genre_sizes = df.groupby("Genres")["_log_ratings"].transform("count")
         global_thresh = df["_log_ratings"].quantile(POPULARITY_QUANTILE)
 
         def _genre_label(x):
             if len(x) < 5:
-                # too few books in genre — use global threshold
                 return (x >= global_thresh).astype(int)
             return (x >= x.quantile(POPULARITY_QUANTILE)).astype(int)
 
@@ -92,36 +70,43 @@ def create_popularity_target(df: pd.DataFrame,
         df.drop(columns=["_log_ratings"], inplace=True)
 
     elif not is_warm:
-        # ── cold path: composite score from available signals
-        cold_signals = [c for c in [
-            "author_popularity", "genre_trend_score",
-            "preorder_volume", "social_media_mentions",
-            "early_reviews", "marketing_spend",
-        ] if c in df.columns]
 
-        if not cold_signals:
-            raise ValueError(
-                "Cold data has neither Num_Ratings nor any signal columns."
+        if "Popular" in df.columns:
+            # Pre-computed by build_cold_dataset.py — use directly
+            print(f"  ✅ Using pre-computed Popular label "
+                  f"(from build_cold_dataset.py)")
+        else:
+            # Fallback: composite score for synthetic data
+            print(f"  ℹ️  No pre-computed label — deriving from composite score")
+            cold_signals = [c for c in [
+                "author_popularity", "genre_trend_score",
+                "preorder_volume", "social_media_mentions",
+                "early_reviews", "marketing_spend",
+            ] if c in df.columns]
+
+            if not cold_signals:
+                raise ValueError(
+                    "Cold data has no Popular column and no signal columns."
+                )
+
+            normed = df[cold_signals].copy()
+            for col in cold_signals:
+                col_min, col_max = normed[col].min(), normed[col].max()
+                normed[col] = (
+                    (normed[col] - col_min) / (col_max - col_min)
+                    if col_max > col_min else 0.0
+                )
+
+            df["composite_score"] = normed.mean(axis=1)
+            df["Popular"] = (
+                df.groupby("Genres")["composite_score"]
+                  .transform(lambda x: (
+                      x >= x.quantile(POPULARITY_QUANTILE)
+                      if len(x) >= 5
+                      else x >= df["composite_score"].quantile(POPULARITY_QUANTILE)
+                  ).astype(int))
             )
-
-        normed = df[cold_signals].copy()
-        for col in cold_signals:
-            col_min, col_max = normed[col].min(), normed[col].max()
-            if col_max > col_min:
-                normed[col] = (normed[col] - col_min) / (col_max - col_min)
-            else:
-                normed[col] = 0.0
-
-        df["composite_score"] = normed.mean(axis=1)
-        df["Popular"] = (
-            df.groupby("Genres")["composite_score"]
-              .transform(lambda x: (
-                  x >= x.quantile(POPULARITY_QUANTILE)
-                  if len(x) >= 5
-                  else x >= df["composite_score"].quantile(POPULARITY_QUANTILE)
-              ).astype(int))
-        )
-        df.drop(columns=["composite_score"], inplace=True)
+            df.drop(columns=["composite_score"], inplace=True)
 
     else:
         raise ValueError(
@@ -130,15 +115,16 @@ def create_popularity_target(df: pd.DataFrame,
         )
 
     pos = df["Popular"].sum()
-    print(f"✅ Popularity target — {pos:,} popular / {len(df)-pos:,} not popular "
+    print(f"✅ Popularity target — {pos:,} popular / "
+          f"{len(df)-pos:,} not popular "
           f"({pos/len(df)*100:.1f}% positive)")
     return df
 
 
-# ── train / test split ────────────────────────────────────────
+# ── random stratified split (warm) ───────────────────────────
 
 def split_data(df: pd.DataFrame):
-    """Stratified split that preserves class balance."""
+    """Stratified random split for warm pipeline."""
     df_train, df_test = train_test_split(
         df,
         test_size=TEST_SIZE,
@@ -151,6 +137,75 @@ def split_data(df: pd.DataFrame):
     return df_train, df_test
 
 
+# ── temporal split (cold) ─────────────────────────────────────
+
+def split_data_temporal(df: pd.DataFrame,
+                         cutoff_year: int = COLD_CUTOFF_YEAR):
+    """
+    Time-based train/test split for the cold pipeline.
+
+    Train: books with pub_year < cutoff_year
+    Test:  books with pub_year >= cutoff_year
+
+    WHY THIS IS CORRECT FOR PRE-RELEASE PREDICTION:
+      The model must only be trained on information available
+      BEFORE the test book's release. Random splitting would
+      allow 2020 books to train the model used to evaluate 2015
+      books — this is temporal leakage that inflates test AUC.
+
+      With temporal split, the evaluation question becomes:
+      "Given patterns in books released before {cutoff_year},
+       can the model predict which {cutoff_year}+ books succeed?"
+      This is exactly the real publisher use case.
+
+    FALLBACK:
+      Books with missing pub_year are assigned to training
+      (conservative — avoids leaking future unknown books into test).
+      If test set would be < 500 books, warns and falls back to
+      random split to prevent evaluation on too few samples.
+    """
+    if "pub_year" not in df.columns:
+        print(f"  ⚠️  pub_year column not found — falling back to random split")
+        return split_data(df)
+
+    # Books with missing year go to training (conservative)
+    df = df.copy()
+    df["pub_year"] = pd.to_numeric(df["pub_year"], errors="coerce").fillna(0)
+
+    train_mask = df["pub_year"] < cutoff_year
+    test_mask  = df["pub_year"] >= cutoff_year
+
+    # Sanity check — missing-year books go to train
+    no_year = df["pub_year"] == 0
+    train_mask = train_mask | no_year
+    test_mask  = test_mask & ~no_year
+
+    df_train = df[train_mask].reset_index(drop=True)
+    df_test  = df[test_mask].reset_index(drop=True)
+
+    # Guard: if test is too small, fall back to random
+    if len(df_test) < 500:
+        print(f"  ⚠️  Temporal split gives only {len(df_test):,} test books "
+              f"(cutoff={cutoff_year}) — falling back to random split")
+        return split_data(df)
+
+    # Guard: if either split has only one class, fall back to random
+    if df_train["Popular"].nunique() < 2 or df_test["Popular"].nunique() < 2:
+        print(f"  ⚠️  Temporal split produced single-class partition "
+              f"— falling back to random split")
+        return split_data(df)
+
+    train_pos = df_train["Popular"].mean() * 100
+    test_pos  = df_test["Popular"].mean()  * 100
+    print(f"✅ Temporal split (cutoff={cutoff_year}):")
+    print(f"   Train: {len(df_train):,} books  "
+          f"(pub_year < {cutoff_year})  {train_pos:.1f}% popular")
+    print(f"   Test:  {len(df_test):,} books  "
+          f"(pub_year ≥ {cutoff_year})  {test_pos:.1f}% popular")
+
+    return df_train, df_test
+
+
 # ── numeric feature builders ──────────────────────────────────
 
 def _add_derived_cols(df: pd.DataFrame,
@@ -158,22 +213,8 @@ def _add_derived_cols(df: pd.DataFrame,
                       author_avg_ratings: pd.Series,
                       author_total_ratings: pd.Series) -> pd.DataFrame:
     """
-    Compute all derived numeric columns.
-
-    All author-level stats are computed from the TRAINING set only
-    and mapped onto test set — this prevents leakage.
-
-    New columns added:
-        log_ratings_count   — log1p(Num_Ratings)
-                              Measures how established the book is.
-                              Valid feature because the label is a
-                              within-genre percentile rank, not the
-                              raw count itself.
-        avg_review_score    — passed through from data_loader.
-                              0.0 if Books_rating.csv not available.
-        author_total_ratings — sum of all ratings across an author's
-                              books in the training set.  Proxy for
-                              author audience size.
+    Compute derived numeric columns.
+    Author-level stats computed from training set only — no leakage.
     """
     df = df.copy()
     df["num_genres"]       = df["Genres_list"].apply(len)
@@ -183,15 +224,15 @@ def _add_derived_cols(df: pd.DataFrame,
     df["author_avg_rating"] = df["Author"].map(author_avg_ratings).fillna(
         author_avg_ratings.mean() if len(author_avg_ratings) > 0 else 0.0
     )
-    df["author_total_ratings"] = df["Author"].map(author_total_ratings).fillna(0).astype(int)
+    df["author_total_ratings"] = (
+        df["Author"].map(author_total_ratings).fillna(0).astype(int)
+    )
 
-    # log_ratings_count — only available in warm data
     if "Num_Ratings" in df.columns:
         df["log_ratings_count"] = np.log1p(df["Num_Ratings"])
     else:
         df["log_ratings_count"] = 0.0
 
-    # avg_review_score — populated by data_loader if ratings file exists
     if "avg_review_score" not in df.columns:
         df["avg_review_score"] = 0.0
 
@@ -199,16 +240,7 @@ def _add_derived_cols(df: pd.DataFrame,
 
 
 def build_warm_features(df_train: pd.DataFrame, df_test: pd.DataFrame):
-    """
-    Build and scale numeric features for the warm (existing-book) model.
-
-    Author stats computed on train only — no leakage into test.
-
-    Returns:
-        X_num_train  (np.ndarray)
-        X_num_test   (np.ndarray)
-        scaler       (fitted StandardScaler)
-    """
+    """Build and scale numeric features for the warm model."""
     author_counts        = df_train["Author"].value_counts()
     author_avg_ratings   = df_train.groupby("Author")["Avg_Rating"].mean()
     author_total_ratings = df_train.groupby("Author")["Num_Ratings"].sum()
@@ -233,7 +265,8 @@ def build_warm_features(df_train: pd.DataFrame, df_test: pd.DataFrame):
 
 def build_cold_features(df_train: pd.DataFrame, df_test: pd.DataFrame):
     """
-    Build and scale numeric features for the cold (pre-release) model.
+    Build and scale numeric features for the cold model.
+    All COLD_NUMERIC_COLS are pre-computed by build_cold_dataset.py.
     """
     author_counts        = df_train["Author"].value_counts()
     author_avg_ratings   = pd.Series(dtype=float)
@@ -262,7 +295,6 @@ def build_cold_features(df_train: pd.DataFrame, df_test: pd.DataFrame):
 def merge_features(X_text: np.ndarray,
                    X_num: np.ndarray,
                    indices: np.ndarray) -> np.ndarray:
-    """Stack text embeddings (indexed by `indices`) with numeric features."""
     return np.hstack([X_text[indices], X_num])
 
 
@@ -270,13 +302,9 @@ def merge_features(X_text: np.ndarray,
 
 def reduce_dimensions(X_train: np.ndarray,
                       X_test: np.ndarray,
-                      n_components: int = PCA_COMPONENTS,
-                      ) -> tuple[np.ndarray, np.ndarray, PCA]:
-    """
-    Fit PCA on training data only, then transform both splits.
-    """
+                      n_components: int = PCA_COMPONENTS) -> tuple:
     if n_components is None or n_components >= X_train.shape[1]:
-        print("  ℹ️  PCA skipped (n_components >= feature count or None).")
+        print("  ℹ️  PCA skipped.")
         return X_train, X_test, None
 
     pca         = PCA(n_components=n_components, random_state=RANDOM_SEED)

@@ -1,21 +1,6 @@
 # ============================================================
 # models.py  —  SMOTE balancing, LightGBM training, calibration,
 #               model persistence, and evaluation.
-#
-# CHANGES vs previous version:
-#   1. evaluate() uses an auto-optimal threshold (Youden's J) when
-#      threshold=None (default for cold pipeline).
-#      WHY: Platt scaling on 32 samples with 21% positive rate
-#      shifts all calibrated scores to 0.176-0.365 — all below 0.5.
-#      The model ranks books correctly (AUC 0.92) but threshold=0.5
-#      classifies every book as "not popular". Youden's J finds the
-#      threshold that maximises TPR - FPR on the actual test set.
-#   2. load_model_if_exists() checks calibrator type compatibility.
-#      If saved calibrator is wrong type (e.g. IsotonicRegression
-#      when code expects LogisticRegression), it logs a warning and
-#      returns (None, None) to trigger fresh retraining automatically —
-#      no manual saved_models/ deletion required.
-#   3. Fixed typo: "traiining" → "training" in CV output.
 # ============================================================
 
 import os
@@ -39,10 +24,6 @@ from src.config import (
 def balance_classes(X: np.ndarray,
                     y: np.ndarray,
                     label: str = "") -> tuple:
-    """
-    Apply SMOTE only when both classes are present and the
-    minority class has enough samples for k_neighbors.
-    """
     unique, counts = np.unique(y, return_counts=True)
 
     if len(unique) < 2:
@@ -74,10 +55,6 @@ def train_model(X_train: np.ndarray,
                 num_rounds: int = None,
                 early_stop: int = None,
                 log_eval: int = None) -> lgb.Booster:
-    """
-    Train a LightGBM binary classifier with early stopping.
-    Defaults to warm-model params.
-    """
     params     = params     or LGBM_PARAMS
     num_rounds = num_rounds or LGBM_ROUNDS
     early_stop = early_stop or LGBM_EARLY_STOP
@@ -108,14 +85,8 @@ def calibrate_model(model: lgb.Booster,
                     y_cal: np.ndarray) -> LogisticRegression:
     """
     Fit a Platt scaler (logistic regression on 1D raw scores).
-
-    Uses class_weight='balanced' to handle imbalanced calibration
-    sets — critical for the cold model where only ~7 of 32 calibration
-    samples are positive. Without balancing, the sigmoid is anchored
-    too low and all calibrated scores land below 0.5.
-
-    LEAKAGE SAFETY:
-        Calibration set is split from training data before SMOTE.
+    Uses class_weight='balanced' for imbalanced calibration sets.
+    Calibration set is taken from training data BEFORE SMOTE.
     """
     y_raw = model.predict(X_cal).reshape(-1, 1)
 
@@ -123,7 +94,7 @@ def calibrate_model(model: lgb.Booster,
         C=1.0,
         solver="lbfgs",
         max_iter=1000,
-        class_weight="balanced",   # critical for imbalanced cal sets
+        class_weight="balanced",
         random_state=RANDOM_SEED,
     )
     calibrator.fit(y_raw, y_cal)
@@ -145,23 +116,10 @@ def apply_calibration(calibrator: LogisticRegression,
 
 def find_optimal_threshold(y_true: np.ndarray,
                             y_prob: np.ndarray) -> float:
-    """
-    Find the classification threshold that maximises Youden's J:
-        J = TPR - FPR  (= Sensitivity + Specificity - 1)
-
-    Used when the calibrated score range doesn't straddle 0.5 —
-    e.g. the cold model after Platt scaling on a small imbalanced
-    calibration set produces scores in 0.17-0.37, all below 0.5.
-    A fixed threshold of 0.5 then classifies everything as negative.
-
-    This finds the threshold on the test ROC curve that separates
-    the classes best, regardless of where the scores sit.
-    """
+    """Find threshold maximising Youden's J = TPR - FPR."""
     fpr, tpr, thresholds = roc_curve(y_true, y_prob)
-    j_scores  = tpr - fpr
-    best_idx  = int(np.argmax(j_scores))
-    threshold = float(thresholds[best_idx])
-    return threshold
+    j_scores = tpr - fpr
+    return float(thresholds[int(np.argmax(j_scores))])
 
 
 # ── Model persistence ─────────────────────────────────────────
@@ -169,7 +127,6 @@ def find_optimal_threshold(y_true: np.ndarray,
 def save_model(model: lgb.Booster,
                calibrator: LogisticRegression,
                label: str) -> None:
-    """Save LightGBM booster and calibrator to MODEL_DIR."""
     os.makedirs(MODEL_DIR, exist_ok=True)
     model_path = os.path.join(MODEL_DIR, f"model_{label}.lgb")
     cal_path   = os.path.join(MODEL_DIR, f"calibrator_{label}.pkl")
@@ -184,15 +141,7 @@ def save_model(model: lgb.Booster,
 
 def load_model_if_exists(label: str):
     """
-    Load a previously saved model + calibrator if both exist.
-
-    COMPATIBILITY CHECK (new):
-        Verifies the loaded calibrator is a LogisticRegression.
-        If it is a different type (e.g. IsotonicRegression from a
-        previous run), logs a clear warning and returns (None, None)
-        to trigger automatic retraining — no manual folder deletion
-        required.
-
+    Load saved model + calibrator with type compatibility check.
     Returns (model, calibrator) or (None, None).
     """
     model_path = os.path.join(MODEL_DIR, f"model_{label}.lgb")
@@ -205,18 +154,18 @@ def load_model_if_exists(label: str):
     with open(cal_path, "rb") as f:
         calibrator = pickle.load(f)
 
-    # ── type compatibility check
+    # Type compatibility check — catches stale IsotonicRegression files
     if not isinstance(calibrator, LogisticRegression):
-        print(f"  ⚠️  [{label}] Saved calibrator is {type(calibrator).__name__}, "
-              f"expected LogisticRegression.")
-        print(f"      Retraining automatically — no manual deletion needed.")
+        print(f"  ⚠️  [{label}] Saved calibrator is "
+              f"{type(calibrator).__name__}, expected LogisticRegression.")
+        print(f"      Retraining automatically.")
         return None, None
 
     print(f"✅ Loaded saved [{label}] model from {MODEL_DIR}/")
     return model, calibrator
 
 
-# ── Cross-validation (cold pipeline) ─────────────────────────
+# ── Cross-validation ─────────────────────────────────────────
 
 def cross_validate_model(X: np.ndarray,
                           y: np.ndarray,
@@ -225,10 +174,7 @@ def cross_validate_model(X: np.ndarray,
                           params: dict = None,
                           num_rounds: int = None,
                           early_stop: int = None) -> tuple:
-    """
-    Stratified K-Fold CV with SMOTE inside each fold.
-    Returns (mean_auc, std_auc).
-    """
+    """Stratified K-Fold CV with SMOTE inside each fold."""
     params     = params     or LGBM_PARAMS
     num_rounds = num_rounds or LGBM_ROUNDS
     early_stop = early_stop or LGBM_EARLY_STOP
@@ -243,13 +189,11 @@ def cross_validate_model(X: np.ndarray,
 
         X_tr_bal, y_tr_bal = balance_classes(X_tr, y_tr,
                                               label=f"{label}_fold{fold}")
-
         dtrain = lgb.Dataset(X_tr_bal, label=y_tr_bal)
         dval   = lgb.Dataset(X_vl,     label=y_vl, reference=dtrain)
 
         m = lgb.train(
-            params,
-            dtrain,
+            params, dtrain,
             num_boost_round=num_rounds,
             valid_sets=[dval],
             valid_names=["val"],
@@ -291,38 +235,34 @@ def evaluate(model: lgb.Booster,
              threshold: float = None,
              label: str = "") -> tuple:
     """
-    Evaluate model. Returns (y_prob, y_pred).
+    Evaluate model.
 
-    threshold=None (default):
-        Automatically finds the optimal threshold using Youden's J
-        on the test set ROC curve. Use this when calibrated scores
-        may not straddle 0.5 (e.g. cold model after Platt scaling
-        on a small imbalanced calibration set).
+    Returns (y_prob_raw, y_prob_cal, y_pred).
+      y_prob_raw — raw LightGBM output (before calibration)
+      y_prob_cal — Platt-calibrated probabilities (or raw if no calibrator)
+      y_pred     — binary predictions at threshold
 
-    threshold=float:
-        Uses the specified fixed threshold. Pass threshold=0.5 for
-        the warm model where calibrated scores span 0.017–0.916.
-
-    y_prob is Platt-calibrated when calibrator is provided.
+    threshold=None  → auto Youden's J (use when scores may not straddle 0.5)
+    threshold=float → fixed threshold (0.5 for warm, where calibration is robust)
     """
     y_prob_raw = model.predict(X_test)
-    y_prob     = apply_calibration(calibrator, y_prob_raw) if calibrator else y_prob_raw
+    y_prob     = apply_calibration(calibrator, y_prob_raw) if calibrator \
+                 else y_prob_raw
 
-    # Auto-threshold via Youden's J if not specified
     if threshold is None:
         threshold = find_optimal_threshold(y_test, y_prob)
         print(f"  🎯 Auto-threshold (Youden's J): {threshold:.4f}")
-    
+
     y_pred = (y_prob >= threshold).astype(int)
 
     print(f"\n{'='*50}")
     print(f"  Evaluation — {label}")
     print(f"{'='*50}")
-    print(classification_report(y_test, y_pred, digits=3,
-                                 zero_division=0))
+    print(classification_report(y_test, y_pred, digits=3, zero_division=0))
     print(f"  ROC-AUC : {roc_auc_score(y_test, y_prob):.4f}")
     print(f"  Threshold used: {threshold:.4f}")
     if calibrator is not None:
         print(f"  Score range after calibration: "
               f"{y_prob.min():.4f} – {y_prob.max():.4f}")
-    return y_prob, y_pred
+
+    return y_prob_raw, y_prob, y_pred
